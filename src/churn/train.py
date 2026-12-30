@@ -1,0 +1,168 @@
+"""Compare models with cross-validation, measure the chosen one on held-out data, save it."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import joblib
+import pandas as pd
+import sklearn
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
+from sklearn.model_selection import RepeatedStratifiedKFold, cross_validate, train_test_split
+from sklearn.pipeline import Pipeline
+
+from .data import Columns, Dataset, Schema
+from .model import Explainer, boosted_trees, build, calibration_error
+
+CHOSEN = "Logistic regression"
+
+
+def _candidates(dataset: Dataset) -> dict[str, Pipeline]:
+    models = {
+        "Logistic regression, balanced classes": build(
+            dataset, LogisticRegression(max_iter=2000, class_weight="balanced")
+        ),
+        CHOSEN: build(dataset),
+        "Boosted trees": build(dataset, boosted_trees()),
+    }
+    extra = dataset.left_out
+    if names := [*extra.numeric, *extra.categorical]:
+        models[f"Logistic regression, adding {', '.join(names)}"] = build(
+            Columns(
+                numeric=[*dataset.numeric, *extra.numeric],
+                categorical=[*dataset.categorical, *extra.categorical],
+            )
+        )
+    return models
+
+
+def train(
+    dataset: Dataset, frame: pd.DataFrame, churned: pd.Series[int], repeats: int = 3
+) -> dict[str, Any]:
+    economics, features = dataset.economics, dataset.features
+    fit, test, y_fit, y_test = train_test_split(
+        frame, churned, test_size=0.2, random_state=42, stratify=churned
+    )
+    folds = RepeatedStratifiedKFold(n_splits=5, n_repeats=repeats, random_state=0)
+    comparison = {}
+    for name, candidate in _candidates(dataset).items():
+        scores = cross_validate(
+            candidate,
+            fit,
+            y_fit,
+            cv=folds,
+            scoring=["roc_auc", "neg_brier_score"],
+            error_score="raise",
+        )
+        comparison[name] = {
+            "roc_auc": float(scores["test_roc_auc"].mean()),
+            "roc_auc_sd": float(scores["test_roc_auc"].std()),
+            "brier": float(-scores["test_neg_brier_score"].mean()),
+        }
+
+    model = build(dataset).fit(fit[features], y_fit)
+    probability = model.predict_proba(test[features])[:, 1]
+    actual = y_test.to_numpy()
+
+    def profit(contacted: Any) -> dict[str, float]:
+        saved = actual[contacted].sum() * economics.save_rate * economics.customer_value
+        return {
+            "contacted": float(contacted.mean()),
+            "profit": float(saved - contacted.sum() * economics.offer_cost),
+        }
+
+    info = {
+        "model": CHOSEN,
+        "cross_validation": comparison,
+        "test": {
+            "customers": len(test),
+            "roc_auc": float(roc_auc_score(actual, probability)),
+            "average_precision": float(average_precision_score(actual, probability)),
+            "brier": float(brier_score_loss(actual, probability)),
+            "calibration_error": calibration_error(probability, actual),
+            "mean_probability": float(probability.mean()),
+            "real_churn": float(actual.mean()),
+        },
+        "economics": {**economics.model_dump(), "threshold": economics.threshold},
+        "schema": Schema.learn(dataset, fit).model_dump(),
+        "strategies": {
+            "Offer to nobody": profit(probability > 2),
+            "Offer to everybody": profit(probability >= 0),
+            "Offer if probability >= 0.5": profit(probability >= 0.5),
+            f"Offer if it pays (>= {economics.threshold:.2f})": profit(
+                probability >= economics.threshold
+            ),
+        },
+        "trained_on": len(fit),
+        "sklearn": sklearn.__version__,
+        "trained_at": datetime.now(UTC).isoformat(timespec="seconds"),
+    }
+    return {"model": model, "explainer": Explainer(model, dataset, fit), "info": info}
+
+
+def save(result: dict[str, Any], folder: Path) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    joblib.dump((result["model"], result["explainer"]), folder / "model.joblib")
+    (folder / "info.json").write_text(json.dumps(result["info"], indent=2), encoding="utf-8")
+
+
+def load(folder: Path) -> tuple[Pipeline, Explainer, dict[str, Any]]:
+    """Only load files you trained yourself: joblib files can run code when opened."""
+    info = json.loads((folder / "info.json").read_text(encoding="utf-8"))
+    if info["sklearn"] != sklearn.__version__:
+        raise RuntimeError(
+            f"the model was trained with scikit-learn {info['sklearn']} and this is "
+            f"{sklearn.__version__}: train it again"
+        )
+    model, explainer = joblib.load(folder / "model.joblib")
+    return model, explainer, info
+
+
+def report(info: dict[str, Any]) -> str:
+    test, money = info["test"], info["economics"]
+    lines = [
+        "# Evaluation",
+        "",
+        "Generated by `churn train`. Do not edit by hand.",
+        "",
+        "## Comparing models (cross-validation on training data)",
+        "",
+        "Lower Brier score is better: it measures whether the probabilities are right.",
+        "",
+        "| Model | ROC AUC | Brier |",
+        "|---|---|---|",
+        *(
+            f"| {name}{' (chosen)' if name == info['model'] else ''} |"
+            f" {s['roc_auc']:.3f} ± {s['roc_auc_sd']:.3f} | {s['brier']:.3f} |"
+            for name, s in info["cross_validation"].items()
+        ),
+        "",
+        f"## Final result ({test['customers']} held-out customers)",
+        "",
+        "| Measure | Value |",
+        "|---|---|",
+        f"| ROC AUC | {test['roc_auc']:.3f} |",
+        f"| Average precision | {test['average_precision']:.3f} |",
+        f"| Brier score | {test['brier']:.3f} |",
+        f"| Average predicted churn | {test['mean_probability']:.1%} |",
+        f"| Real churn | {test['real_churn']:.1%} |",
+        f"| Calibration error | {test['calibration_error']:.3f} |",
+        "",
+        "## What it is worth",
+        "",
+        f"Assumptions: an offer costs {money['offer_cost']:.0f} EUR, a customer is worth"
+        f" {money['customer_value']:.0f} EUR, and the offer keeps {money['save_rate']:.0%} of the"
+        " customers who were leaving.",
+        "",
+        "| Strategy | Customers contacted | Profit |",
+        "|---|---|---|",
+        *(
+            f"| {name} | {s['contacted']:.1%} | {s['profit']:,.0f} EUR |"
+            for name, s in info["strategies"].items()
+        ),
+    ]
+    return "\n".join(lines) + "\n"

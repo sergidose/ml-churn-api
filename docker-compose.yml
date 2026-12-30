@@ -1,10 +1,19 @@
+# Trains once into a volume, then serves. To train again: docker compose run --rm train
 services:
+  train:
+    build: .
+    command: [churn, train]
+    volumes: ["models:/app/models"]
   api:
     build: .
-    ports:
-      - "8000:8000"
-    environment:
-      - PORT=8000
-    volumes:
-      - ./models:/app/models
-      - ./data:/app/data
+    depends_on: {train: {condition: service_completed_successfully}}
+    ports: ["127.0.0.1:8000:8000"]
+    environment: {API_KEYS: "${API_KEYS:-}"}
+    volumes: ["models:/app/models:ro"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 3s
+      retries: 20
+volumes:
+  models:
