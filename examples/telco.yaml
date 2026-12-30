@@ -1,0 +1,30 @@
+# Describes a dataset. Copy this file and change the column names to use your own data.
+target: Churn          # column that says whether the customer left
+positive: "Yes"        # value of that column that means "left"
+
+numeric: [tenure, MonthlyCharges]
+categorical:
+  - Partner
+  - Dependents
+  - PhoneService
+  - MultipleLines
+  - InternetService
+  - OnlineSecurity
+  - OnlineBackup
+  - DeviceProtection
+  - TechSupport
+  - StreamingTV
+  - StreamingMovies
+  - Contract
+  - PaperlessBilling
+  - PaymentMethod
+
+# Left out of the model on purpose. The report shows what leaving them out costs.
+#   gender, SeniorCitizen: offers should not depend on them.
+#   TotalCharges: close to tenure x MonthlyCharges, it makes explanations unstable.
+left_out: {numeric: [TotalCharges], categorical: [gender, SeniorCitizen]}
+
+# Your own numbers. These are assumptions, not data.
+offer_cost: 20         # what one retention offer costs
+customer_value: 500    # what you lose when a customer leaves
+save_rate: 0.2         # share of leaving customers that stay because of the offer

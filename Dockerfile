@@ -1,18 +1,19 @@
-FROM python:3.12-slim
-
+# syntax=docker/dockerfile:1
+FROM python:3.13-slim-bookworm AS build
+COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /bin/uv
 WORKDIR /app
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
+COPY pyproject.toml uv.lock README.md LICENSE ./
+RUN uv sync --locked --no-dev --no-install-project
+COPY src ./src
+RUN uv sync --locked --no-dev --no-editable
 
-# Evita cachés y mejora logs
-ENV PYTHONDONTWRITEBYTECODE=1
-ENV PYTHONUNBUFFERED=1
-
-# Dependencias
-COPY requirements.txt requirements-dev.txt ./
-RUN pip install --no-cache-dir -r requirements.txt -r requirements-dev.txt
-
-# Código
-COPY . .
-
+FROM python:3.13-slim-bookworm
+WORKDIR /app
+RUN useradd --uid 10001 --create-home app && mkdir data models && chown app data models
+COPY --from=build /app/.venv /app/.venv
+COPY examples ./examples
+ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1
+USER 10001
 EXPOSE 8000
-
-CMD ["python", "scripts/start_api.py"]
+CMD ["churn", "serve", "--host", "0.0.0.0"]
